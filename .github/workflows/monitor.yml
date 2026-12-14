@@ -1,0 +1,80 @@
+name: Binance 公告与华语广场
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "*.py"
+      - ".github/workflows/monitor.yml"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "monitor 正常运行 / check 只读 / test 测试邮件 / health 健康报告"
+        type: choice
+        default: monitor
+        options: [monitor, check, test, health]
+  schedule:
+    - cron: "*/5 * * * *"
+    - cron: "2 12 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binance-notifications
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: 离线测试
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: python3 -m unittest discover > /dev/null
+      - name: 检查是否已配置邮件（只使用布尔值）
+        if: github.event_name == 'push'
+        env:
+          QQ_EMAIL_SET: ${{ secrets.QQ_EMAIL != '' }}
+          QQ_AUTH_CODE_SET: ${{ secrets.QQ_AUTH_CODE != '' }}
+          TO_EMAIL_SET: ${{ secrets.TO_EMAIL != '' }}
+        run: |
+          for field in QQ_EMAIL QQ_AUTH_CODE TO_EMAIL; do
+            name="${field}_SET"
+            if [ "${!name}" != "true" ]; then
+              echo "::warning::等待配置：$field"
+              echo "缺少 $field，未发信。" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: 验证公告和广场（不使用邮箱）
+        if: github.event_name == 'push' || inputs.mode == 'check'
+        run: python3 cloud.py check
+      - name: 检查邮件配置与处理推送
+        id: send
+        if: github.event_name != 'push' && inputs.mode != 'check'
+        env:
+          QQ_EMAIL: ${{ secrets.QQ_EMAIL }}
+          QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '2 12 * * *' && 'health') || 'monitor' }}
+        run: python3 cloud.py "$MODE"
+      - name: 只保存已见编号及首次测试标志
+        if: always() && (steps.send.outcome == 'success' || steps.send.outcome == 'failure')
+        run: |
+          git add -- data/seen.json
+          if test -f data/mail-ready; then
+            git add -- data/mail-ready
+          fi
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update monitor state"
+          git push origin HEAD:main
